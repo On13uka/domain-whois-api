@@ -1,4 +1,8 @@
-﻿# Domain WHOIS API
+[![RapidAPI](https://img.shields.io/badge/RapidAPI-Live-brightgreen)](https://rapidapi.com/On13uka/api/domain-whois2)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.13-blue)](https://python.org)
+
+# Domain WHOIS API
 
 Unified WHOIS data for any domain via RDAP protocol. Free public data source, no API key required.
 
@@ -64,3 +68,19 @@ uvicorn app.main:app --reload --port 8123
 ## Data source
 
 RDAP (Registration Data Access Protocol) is the modern replacement for WHOIS, standardized in RFC 7483. Bootstrap via `rdap.org` redirects to the authoritative registry server for each TLD.
+
+## Available on RapidAPI
+
+**Live API:** https://rapidapi.com/On13uka/api/domain-whois2
+
+Subscribe and get instant API key. Free tier: 100 requests/month.
+
+## Other APIs in the Portfolio
+
+- [Domain WHOIS](https://github.com/On13uka/domain-whois-api)
+- [Company Info](https://github.com/On13uka/company-info-api)
+- [Email Validator](https://github.com/On13uka/email-validator-api)
+- [IP Geolocation](https://github.com/On13uka/ip-geolocation-api)
+- [Sanctions Screener](https://github.com/On13uka/sanctions-screener-api)
+
+All APIs available on RapidAPI: https://rapidapi.com/user/On13uka
