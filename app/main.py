@@ -25,6 +25,7 @@ from .ssl_lookup import fetch_ssl_info
 from .subdomain_lookup import fetch_subdomains
 from .takeover_check import scan_takeover, TAKEOVER_MAX_SUBDOMAINS
 from .wayback_lookup import fetch_first_seen_online
+from .email_security import fetch_email_security, EMAIL_SECURITY_OVERALL_TIMEOUT
 
 logger = logging.getLogger("domain-whois")
 
@@ -32,9 +33,10 @@ app = FastAPI(
     title="Domain WHOIS API",
     description=(
         "Unified WHOIS data + DNS records + SSL certificate info + subdomain "
-        "discovery + takeover risk scoring for any domain."
+        "discovery + takeover risk scoring + email-security posture score "
+        "(SPF/DMARC/DKIM/DNSSEC/MTA-STS) for any domain."
     ),
-    version="2.1.0",
+    version="2.2.0",
 )
 
 RDAP_BOOTSTRAP = "https://rdap.org/domain/{domain}"
@@ -163,6 +165,15 @@ def _fetch_first_seen_blocking(domain: str) -> dict | None:
         return None
 
 
+def _fetch_email_security_blocking(domain: str) -> dict | None:
+    """Blocking email-security scan (runs in thread). Best-effort."""
+    try:
+        return fetch_email_security(domain)
+    except Exception as e:
+        logger.warning("email_security scan failed for %s: %s", domain, e)
+        return None
+
+
 def _run_takeover_blocking(subdomains: list[str], apex: str) -> dict | None:
     """Blocking takeover scan (runs in thread)."""
     try:
@@ -269,6 +280,7 @@ def _build_response(
     include_subdomains=False,
     include_takeover=False,
     include_wayback=True,
+    include_email_security=False,
 ):
     whois = _build_whois(domain, rdap)
     response: dict[str, Any] = {
@@ -285,6 +297,9 @@ def _build_response(
             response["ssl_error"] = ssl_info["_error"]
         else:
             response["ssl"] = ssl_info
+    if include_email_security:
+        es = _fetch_email_security_blocking(domain)
+        response["email_security"] = es
     if include_subdomains:
         subs = _fetch_subdomains_blocking(domain)
         if subs is None:
@@ -337,9 +352,9 @@ async def api_error_handler(request, exc):
 async def root():
     return {
         "name": "Domain WHOIS API",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "endpoints": {
-            "lookup": "/whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true",
+            "lookup": "/whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true&email_security=true",
             "batch": "POST /batch {\"domains\": [\"example.com\", ...]}",
             "health": "/health",
         },
@@ -351,13 +366,14 @@ async def root():
             "crt.sh - subdomain discovery (Certificate Transparency logs)",
             "EdOverflow/can-i-take-over-xyz (MIT) - takeover fingerprints",
             "Internet Archive Wayback Machine - first seen online",
+            "Cloudflare DNS-over-HTTPS - email security (SPF/DMARC/DKIM/DNSSEC/MTA-STS)",
         ],
     }
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.1.0"}
+    return {"status": "ok", "version": "2.2.0"}
 
 
 @app.get("/whois")
@@ -377,6 +393,15 @@ async def whois(
             f"at {TAKEOVER_MAX_SUBDOMAINS})"
         ),
     ),
+    email_security: bool = Query(
+        False,
+        description=(
+            "Run email-security posture scan (SPF/DMARC/DKIM/DNSSEC/MTA-STS) "
+            "and return a 0-100 composite score. Opt-in - requires extra DNS "
+            f"queries (up to ~8, ~{int(EMAIL_SECURITY_OVERALL_TIMEOUT)}s cap). "
+            "Not available in /batch."
+        ),
+    ),
 ):
     dom = _normalize(domain)
     rdap = await _fetch_rdap(dom)
@@ -387,6 +412,7 @@ async def whois(
         include_ssl=ssl,
         include_subdomains=subdomains,
         include_takeover=takeover,
+        include_email_security=email_security,
     )
 
 

@@ -382,11 +382,11 @@ def test_batch_rejects_too_many_domains(client):
 
 
 def test_health(client):
-    """Sanity: health endpoint reports version 2.1.0."""
+    """Sanity: health endpoint reports version 2.2.0."""
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
-    assert r.json()["version"] == "2.1.0"
+    assert r.json()["version"] == "2.2.0"
 
 
 # --------------------------------------------------------------------------- #
@@ -736,3 +736,274 @@ def test_takeover_caps_at_50(monkeypatch):
     result = scan_takeover(subs, "example.com")
     assert result["scanned"] == TAKEOVER_MAX_SUBDOMAINS
     assert "capped at 50" in result["note"]
+
+
+# --------------------------------------------------------------------------- #
+# v2.2.0 - email security posture score (SPF/DMARC/DKIM/DNSSEC/MTA-STS)
+# --------------------------------------------------------------------------- #
+# Patching strategy: app.main.fetch_email_security is the import boundary the
+# /whois endpoint calls (via _fetch_email_security_blocking). For unit tests of
+# the scoring logic itself we call app.email_security.fetch_email_security
+# directly and patch app.email_security.query_txt_record /
+# query_dnskey_present (which email_security.py imports by name).
+
+
+def _patch_email_security(monkeypatch, *, spf=None, dmarc=None, dkim_map=None,
+                          dnssec=False, mta_sts=None, spf_error=False,
+                          dmarc_error=False, dkim_error=False,
+                          dnssec_error=False, mta_sts_error=False):
+    """Patch the DoH helpers email_security.py uses.
+
+    - spf/dmarc/mta_sts: the TXT record string to return (or None for absent).
+    - dkim_map: {selector: record_string_or_None}; selectors not in the map
+      return None (absent).
+    - dnssec: bool whether DNSKEY is present.
+    - *_error: if True, the helper raises (simulating a timeout/network error)
+      so the _safe wrapper exercises graceful degradation.
+    """
+    import app.email_security as es
+
+    def fake_query_txt(domain):
+        dom = domain.lower()
+        if spf_error and dom == "example.com":
+            raise TimeoutError("dns timeout")
+        if dmarc_error and dom == "_dmarc.example.com":
+            raise TimeoutError("dns timeout")
+        if mta_sts_error and dom == "_mta-sts.example.com":
+            raise TimeoutError("dns timeout")
+        if dom == "example.com":
+            return spf
+        if dom == "_dmarc.example.com":
+            return dmarc
+        if dom == "_mta-sts.example.com":
+            return mta_sts
+        # DKIM selector probes: {selector}._domainkey.example.com
+        if dom.endswith("._domainkey.example.com"):
+            if dkim_error:
+                raise TimeoutError("dns timeout")
+            sel = dom.split("._domainkey.example.com", 1)[0]
+            if dkim_map is None:
+                return None
+            return dkim_map.get(sel)
+        return None
+
+    def fake_query_dnskey(domain):
+        if dnssec_error:
+            raise TimeoutError("dns timeout")
+        return bool(dnssec)
+
+    monkeypatch.setattr(es, "query_txt_record", fake_query_txt)
+    monkeypatch.setattr(es, "query_dnskey_present", fake_query_dnskey)
+
+
+def _es_via_endpoint(client, monkeypatch, **patches):
+    """Call /whois?email_security=true with patched DoH helpers; return body."""
+    _patch_email_security(monkeypatch, **patches)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get(
+            "/whois",
+            params={
+                "domain": "example.com",
+                "dns": "false",
+                "ssl": "false",
+                "email_security": "true",
+            },
+        )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_email_security_all_present_score_100(monkeypatch):
+    """All 5 checks present with strongest policy -> score 100, grade A."""
+    from app.email_security import fetch_email_security
+
+    _patch_email_security(
+        monkeypatch,
+        spf="v=spf1 ip4:1.2.3.4 -all",       # hardfail -> 20
+        dmarc="v=DMARC1; p=reject; pct=100", # reject -> 20
+        dkim_map={"default": "v=DKIM1; k=rsa; p=MIGfMA0..."},  # present -> 20
+        dnssec=True,                          # -> 20
+        mta_sts="v=STSv1; id=20260101",       # -> 20
+    )
+    result = fetch_email_security("example.com")
+    assert result["score"] == 100
+    assert result["grade"] == "A"
+    assert result["checks"]["spf"]["policy"] == "hardfail"
+    assert result["checks"]["dmarc"]["policy"] == "reject"
+    assert result["checks"]["dmarc"]["pct"] == 100
+    assert result["checks"]["dkim"]["present"] is True
+    assert result["checks"]["dkim"]["selector"] == "default"
+    assert result["checks"]["dnssec"]["enabled"] is True
+    assert result["checks"]["mta_sts"]["present"] is True
+    assert result["checks"]["mta_sts"]["id"] == "20260101"
+    assert "mta-sts.txt" in result["checks"]["mta_sts"]["policy_url"]
+
+
+def test_email_security_none_present_score_0(monkeypatch):
+    """No checks present -> score 0, grade D."""
+    from app.email_security import fetch_email_security
+
+    _patch_email_security(
+        monkeypatch,
+        spf=None,
+        dmarc=None,
+        dkim_map=None,
+        dnssec=False,
+        mta_sts=None,
+    )
+    result = fetch_email_security("example.com")
+    assert result["score"] == 0
+    assert result["grade"] == "D"
+    assert result["checks"]["spf"]["present"] is False
+    assert result["checks"]["dmarc"]["present"] is False
+    assert result["checks"]["dkim"]["present"] is False
+    assert result["checks"]["dkim"]["selectors_checked"] == ["default", "google", "selector1"]
+    assert result["checks"]["dnssec"]["enabled"] is False
+    assert result["checks"]["mta_sts"]["present"] is False
+    assert "Weak" in result["verdict"]
+
+
+def test_email_security_spf_policy_score_diffs(monkeypatch):
+    """SPF hardfail(20) > softfail(15) > none(10) score differences."""
+    from app.email_security import fetch_email_security
+
+    # hardfail
+    _patch_email_security(monkeypatch, spf="v=spf1 -all", dmarc=None,
+                          dkim_map=None, dnssec=False, mta_sts=None)
+    s_hard = fetch_email_security("example.com")["score"]
+    # softfail
+    _patch_email_security(monkeypatch, spf="v=spf1 ~all", dmarc=None,
+                          dkim_map=None, dnssec=False, mta_sts=None)
+    s_soft = fetch_email_security("example.com")["score"]
+    # none (+all)
+    _patch_email_security(monkeypatch, spf="v=spf1 +all", dmarc=None,
+                          dkim_map=None, dnssec=False, mta_sts=None)
+    s_none = fetch_email_security("example.com")["score"]
+
+    assert s_hard == 20
+    assert s_soft == 15
+    assert s_none == 10
+    assert s_hard > s_soft > s_none
+
+
+def test_email_security_dmarc_policy_score_diffs(monkeypatch):
+    """DMARC reject(20) > quarantine(15) > none(10) score differences."""
+    from app.email_security import fetch_email_security
+
+    _patch_email_security(monkeypatch, spf=None,
+                          dmarc="v=DMARC1; p=reject; pct=100",
+                          dkim_map=None, dnssec=False, mta_sts=None)
+    s_reject = fetch_email_security("example.com")["score"]
+    _patch_email_security(monkeypatch, spf=None,
+                          dmarc="v=DMARC1; p=quarantine; pct=50",
+                          dkim_map=None, dnssec=False, mta_sts=None)
+    s_quar = fetch_email_security("example.com")["score"]
+    _patch_email_security(monkeypatch, spf=None,
+                          dmarc="v=DMARC1; p=none; pct=0",
+                          dkim_map=None, dnssec=False, mta_sts=None)
+    s_none = fetch_email_security("example.com")["score"]
+
+    assert s_reject == 20
+    assert s_quar == 15
+    assert s_none == 10
+    assert s_reject > s_quar > s_none
+    # pct parsed correctly
+    _patch_email_security(monkeypatch, spf=None,
+                          dmarc="v=DMARC1; p=quarantine; pct=50",
+                          dkim_map=None, dnssec=False, mta_sts=None)
+    res = fetch_email_security("example.com")
+    assert res["checks"]["dmarc"]["pct"] == 50
+
+
+def test_email_security_one_check_times_out_graceful(monkeypatch):
+    """A single DNS query timeout degrades gracefully: that check scores 0,
+    others still complete, overall response is well-formed."""
+    from app.email_security import fetch_email_security
+
+    _patch_email_security(
+        monkeypatch,
+        spf="v=spf1 -all",        # SPF works -> 20
+        dmarc=None,
+        dkim_map=None,
+        dnssec=False,
+        mta_sts=None,
+        spf_error=True,           # SPF query raises -> SPF scores 0, marked failed
+    )
+    result = fetch_email_security("example.com")
+    # SPF failed -> 0; nothing else present -> total 0.
+    assert result["score"] == 0
+    assert result["checks"]["spf"]["present"] is False
+    assert result["checks"]["spf"].get("error") == "check_failed"
+    # Other checks still ran and have well-formed shapes.
+    assert "present" in result["checks"]["dmarc"]
+    assert "enabled" in result["checks"]["dnssec"]
+
+
+def test_email_security_dkim_selectors_tried_none_present(monkeypatch):
+    """All 3 DKIM selectors probed, none present -> present: False, list shown."""
+    from app.email_security import fetch_email_security
+
+    _patch_email_security(
+        monkeypatch,
+        spf="v=spf1 -all",
+        dmarc="v=DMARC1; p=reject; pct=100",
+        dkim_map={"default": None, "google": None, "selector1": None},
+        dnssec=True,
+        mta_sts="v=STSv1; id=20260101",
+    )
+    result = fetch_email_security("example.com")
+    dkim = result["checks"]["dkim"]
+    assert dkim["present"] is False
+    assert dkim["selectors_checked"] == ["default", "google", "selector1"]
+    # Everything else present -> score 80, grade B+.
+    assert result["score"] == 80
+    assert result["grade"] == "B+"
+
+
+def test_email_security_endpoint_returns_block(client, monkeypatch):
+    """The /whois endpoint with email_security=true returns the email_security
+    block in the response alongside whois."""
+    body = _es_via_endpoint(
+        client,
+        monkeypatch,
+        spf="v=spf1 -all",
+        dmarc="v=DMARC1; p=reject; pct=100",
+        dkim_map={"default": "v=DKIM1; k=rsa; p=AAA"},
+        dnssec=True,
+        mta_sts="v=STSv1; id=20260101",
+    )
+    assert "email_security" in body
+    es = body["email_security"]
+    assert es["score"] == 100
+    assert es["grade"] == "A"
+    assert "verdict" in es and isinstance(es["verdict"], str)
+    assert "fetched_at" in es
+    assert "checks" in es
+    # Additive: whois still present.
+    assert "whois" in body
+    # email_security is opt-in: default request omits it.
+
+
+def test_email_security_opt_in_default_off(client, monkeypatch):
+    """Without email_security=true the block is absent (additive, opt-in)."""
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get(
+            "/whois",
+            params={"domain": "example.com", "dns": "false", "ssl": "false"},
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "email_security" not in body

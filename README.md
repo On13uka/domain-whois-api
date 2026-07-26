@@ -1,15 +1,22 @@
 [![RapidAPI](https://img.shields.io/badge/RapidAPI-Live-brightgreen)](https://rapidapi.com/On13uka/api/domain-whois2)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13-blue)](https://python.org)
-[![Version](https://img.shields.io/badge/version-2.1.0-purple)](#)
+[![Version](https://img.shields.io/badge/version-2.2.0-purple)](#)
 
 # Domain WHOIS API
 
-Unified domain intelligence: **WHOIS + DNS records + SSL certificate info + subdomain discovery + takeover risk scoring** for any domain. Six free public data sources, no API key required.
+Unified domain intelligence: **WHOIS + DNS records + SSL certificate info + subdomain discovery + takeover risk scoring + email-security posture score** for any domain. Seven free public data sources, no API key required.
 
 > **Killer differentiator:** No other free WHOIS API offers subdomain takeover risk scoring. Built on free Certificate Transparency logs (crt.sh) + CNAME fingerprinting against the MIT-licensed [EdOverflow/can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) fingerprint database. Targets the bug-bounty / security / recon segment.
 
-## What's new in v2.1.0
+> **Email-security posture score:** SPF / DMARC / DKIM / DNSSEC / MTA-STS in one scan, scored 0-100 with a letter grade. This is **table-stakes** (IntoDNS.ai ships a similar scan free + MIT) - we don't claim it as unique. **The differentiator is bundling**: we give you WHOIS + DNS + SSL + subdomains + takeover risk + email-security score in a single call, where IntoDNS gives you the email slice alone.
+
+## What's new in v2.2.0
+
+- **Email-security posture score** (SPF / DMARC / DKIM / DNSSEC / MTA-STS) - opt-in via `email_security=true`. Returns a 0-100 composite score, letter grade (A-D), one-line plain-English verdict, and per-check details. ~5 DNS queries, 10s per-query timeout, 30s overall cap. Each check degrades gracefully (a failed query scores 0 and is marked `check_failed`, never crashes the scan). Not included in `/batch` (too many DNS queries for the batch timeout).
+- Additive response shape: every existing v2.0.0 / v2.1.0 field is preserved
+
+## What was new in v2.1.0
 
 - **Subdomain discovery** via crt.sh Certificate Transparency logs (opt-in, `subdomains=true`)
 - **Subdomain takeover risk scoring** — HIGH / MEDIUM / LOW / UNKNOWN per subdomain, CNAME-fingerprint based (opt-in, `takeover=true`, capped at 50 subdomains)
@@ -36,6 +43,11 @@ All data sources are free and require no API key:
 | **crt.sh** (Sectigo) | **Subdomain discovery** from public Certificate Transparency logs | `crt.sh/?q=%.{domain}&output=json` (RFC 6962 CT data, free, no key) |
 | **EdOverflow/can-i-take-over-xyz** (MIT) | **Takeover fingerprints** for dangling-CNAME detection (Heroku, GitHub Pages, S3, etc.) | Bundled + refreshed weekly from the upstream repo |
 | **Internet Archive Wayback Machine** | **First seen online** (earliest archived snapshot) | CDX API `web.archive.org/cdx/search/cdx` |
+| **Cloudflare DNS-over-HTTPS** (TXT + DNSKEY) | **Email-security posture** signals: SPF, DMARC, DKIM, DNSSEC, MTA-STS | Same `cloudflare-dns.com/dns-query` endpoint, extra TXT/DNSKEY queries |
+| **Cloudflare DNS-over-HTTPS** (TXT + DNSKEY) | **Email-security posture** signals: SPF, DMARC, DKIM, DNSSEC, MTA-STS | Same `cloudflare-dns.com/dns-query` endpoint, extra TXT/DNSKEY queries |
+| **Cloudflare DNS-over-HTTPS** (TXT + DNSKEY) | **Email-security posture** signals: SPF, DMARC, DKIM, DNSSEC, MTA-STS | Same `cloudflare-dns.com/dns-query` endpoint, extra TXT/DNSKEY queries |
+| **Cloudflare DNS-over-HTTPS** (TXT + DNSKEY) | **Email-security posture** signals: SPF, DMARC, DKIM, DNSSEC, MTA-STS | Same `cloudflare-dns.com/dns-query` endpoint, extra TXT/DNSKEY queries |
+| **Cloudflare DNS-over-HTTPS** (TXT + DNSKEY) | **Email-security posture** signals: SPF, DMARC, DKIM, DNSSEC, MTA-STS | Same `cloudflare-dns.com/dns-query` endpoint, extra TXT/DNSKEY queries |
 
 ### Attribution
 
@@ -58,11 +70,12 @@ Returns WHOIS data (under `whois`), optional DNS records, optional SSL certifica
 | `ssl` | bool | `true` | Include SSL certificate info |
 | `subdomains` | bool | `false` | Include subdomain discovery via crt.sh CT logs (slow, ~3-5s, opt-in) |
 | `takeover` | bool | `false` | Run takeover risk scoring on discovered subdomains (requires `subdomains=true`; expensive - one DNS call per subdomain, capped at 50) |
+| `email_security` | bool | `false` | Run email-security posture scan (SPF/DMARC/DKIM/DNSSEC/MTA-STS) and return a 0-100 score with letter grade. Opt-in - requires ~5 extra DNS queries (10s per-query timeout, 30s overall cap). Not available in `/batch` |
 
 **Example:**
 
 ```bash
-curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true"
+curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true&email_security=true"
 ```
 
 **Response (v2.1.0 additive shape):**
@@ -143,6 +156,19 @@ curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true&s
     "source": "Wayback Machine (Internet Archive)",
     "fetched_at": "2026-07-26T15:00:00+00:00"
   },
+  "email_security": {
+    "score": 80,
+    "grade": "B+",
+    "verdict": "Good - SPF, DMARC, DKIM, DNSSEC in place, room to harden",
+    "checks": {
+      "spf": {"present": true, "record": "v=spf1 ip4:1.2.3.4 -all", "policy": "hardfail"},
+      "dmarc": {"present": true, "record": "v=DMARC1; p=reject; pct=100", "policy": "reject", "pct": 100},
+      "dkim": {"present": true, "selector": "default", "selectors_checked": ["default", "google", "selector1"], "record": "v=DKIM1; k=rsa; p=MIGfMA0..."},
+      "dnssec": {"enabled": true},
+      "mta_sts": {"present": false}
+    },
+    "fetched_at": "2026-07-26T15:00:00+00:00"
+  },
   "fetched_at": "2026-07-26T15:00:00+00:00"
 }
 ```
@@ -181,9 +207,25 @@ curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true&s
 - `null` when the domain has never been archived or the Archive is unreachable.
 - Cached for 30 days. No SLA from the Internet Archive - treat as best-effort.
 
+**Notes on `email_security` (opt-in, `email_security=true`):**
+- Runs 5 DNS checks via Cloudflare DoH: SPF (root TXT), DMARC (`_dmarc.<domain>` TXT), DKIM (probes `default._domainkey`, `google._domainkey`, `selector1._domainkey` TXT), DNSSEC (DNSKEY record), MTA-STS (`_mta-sts.<domain>` TXT).
+- **Composite score 0-100**, each check contributes up to 20 points:
+  - **SPF** present: +20 (`hardfail` / `-all`), +15 (`softfail` / `~all`), +10 (`none` / `+all` / `?all` or no `all` mechanism)
+  - **DMARC** present: +20 (`p=reject`), +15 (`p=quarantine`), +10 (`p=none`)
+  - **DKIM** present (any probed selector): +20
+  - **DNSSEC** enabled (DNSKEY published): +20
+  - **MTA-STS** present (`v=STSv1` TXT): +20
+- **Grade scale:** 90-100 = A, 80-89 = B+, 70-79 = B, 60-69 = C+, 50-59 = C, <50 = D
+- **Verdict:** one-line plain-English summary (e.g. "Strong - SPF, DMARC, DKIM, DNSSEC, MTA-STS configured").
+- **Graceful degradation:** if one DNS query fails (timeout, network error), that check scores 0 and is annotated with `"error": "check_failed"` - the scan never crashes. The other checks still complete.
+- **Timeouts:** 10s per DNS query, 30s overall hard cap.
+- **DKIM selectors are best-effort.** We probe 3 common selectors (`default`, `google`, `selector1`). A domain may use a custom selector we don't probe - in that case `dkim.present` will be `false` even though DKIM is configured. We cannot enumerate every possible selector; this is a known limitation documented here.
+- **Not included in `/batch`** - too many DNS queries for the 30s batch timeout.
+- **Table-stakes, not a differentiator.** IntoDNS.ai ships a similar email-security scan free + MIT-licensed. We don't claim uniqueness. The differentiator is **bundling**: WHOIS + DNS + SSL + subdomains + takeover risk + email-security score in one call, where IntoDNS gives you the email slice alone.
+
 ### POST /batch
 
-Batch lookup up to **50 domains** in a single request. Results are returned in the same order as input, parallelized with a thread pool (10 workers) and a 30s overall timeout. Batch responses include `whois` (with `domain_age`), `dns`, and `ssl` per domain; subdomain/takeover/wayback are not included in batch results (they are slow and would blow the batch timeout).
+Batch lookup up to **50 domains** in a single request. Results are returned in the same order as input, parallelized with a thread pool (10 workers) and a 30s overall timeout. Batch responses include `whois` (with `domain_age`), `dns`, and `ssl` per domain; subdomain/takeover/wayback/email_security are not included in batch results (they are slow and would blow the batch timeout).
 
 **Request body:**
 
@@ -301,7 +343,7 @@ pytest tests/ -v
 3. Connect repo, Render auto-detects `render.yaml`
 4. Free tier: 750 hours/month, 15-min sleep on idle
 
-`render.yaml` is preconfigured. The batch endpoint's 30s timeout fits comfortably within Render's request timeout. The `/whois` endpoint with `subdomains=true&takeover=true` can take up to ~20s on a domain with 50 subdomains - also within Render's free-tier request timeout.
+`render.yaml` is preconfigured. The batch endpoint's 30s timeout fits comfortably within Render's request timeout. The `/whois` endpoint with `subdomains=true&takeover=true` can take up to ~20s on a domain with 50 subdomains - also within Render's free-tier request timeout. Adding `email_security=true` adds up to ~5 more DNS queries (10s per-query, 30s overall cap) - still within Render's free-tier request timeout. With `email_security=true` the scan adds up to ~30s of DNS queries (5 checks, 10s per-query timeout) - within Render's free-tier request timeout but expect ~2-5s typical when DNS is responsive.
 
 ## Available on RapidAPI
 

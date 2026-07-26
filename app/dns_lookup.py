@@ -25,6 +25,7 @@ _TYPE_CNAME = 5
 _TYPE_MX = 15
 _TYPE_TXT = 16
 _TYPE_AAAA = 28
+_TYPE_DNSKEY = 48  # RFC 4034 - DNSSEC key record
 
 _QUERY_TYPES = [
     ("A", _TYPE_A),
@@ -130,6 +131,77 @@ def fetch_dns_records(
     except Exception as e:
         logger.warning("dns lookup failed for %s: %s", domain, e)
         return {"error": f"dns_lookup_failed: {e}"}
+    finally:
+        if own_client:
+            client.close()
+
+
+# --------------------------------------------------------------------------- #
+# Email-security helpers (SPF / DMARC / DKIM / DNSSEC / MTA-STS)
+# --------------------------------------------------------------------------- #
+# These are best-effort DNS probes used by app/email_security.py. Each helper
+# degrades gracefully: a network/parse failure returns a sentinel (None or
+# False) rather than raising, so the caller can score that check as 0 without
+# crashing the whole email-security scan.
+EMAIL_SECURITY_QUERY_TIMEOUT = 10.0  # per DNS query
+EMAIL_SECURITY_OVERALL_TIMEOUT = 30.0  # hard cap for all 5 checks
+
+
+def query_txt_record(
+    domain: str,
+    client: httpx.Client | None = None,
+) -> str | None:
+    """Return the first TXT record string for `domain`, or None if absent.
+
+    Used for SPF (root), DMARC (_dmarc.<domain>), MTA-STS (_mta-sts.<domain>).
+    On any failure (network, parse, NXDOMAIN) returns None - callers treat
+    None as "record not present" and score 0.
+    """
+    own_client = client is None
+    if own_client:
+        client = httpx.Client(timeout=EMAIL_SECURITY_QUERY_TIMEOUT, follow_redirects=True)
+    try:
+        try:
+            records = _query_one(client, domain, _TYPE_TXT)
+        except Exception:
+            return None
+        return records[0] if records else None
+    finally:
+        if own_client:
+            client.close()
+
+
+def query_dnskey_present(
+    domain: str,
+    client: httpx.Client | None = None,
+) -> bool:
+    """Return True if `domain` publishes a DNSKEY record (DNSSEC signed).
+
+    Presence of any DNSKEY answer is treated as DNSSEC enabled. We do not
+    validate the chain - this is a posture signal, not a validator.
+    """
+    own_client = client is None
+    if own_client:
+        client = httpx.Client(timeout=EMAIL_SECURITY_QUERY_TIMEOUT, follow_redirects=True)
+    try:
+        try:
+            r = client.get(
+                DOH_ENDPOINT,
+                params={"name": domain, "type": _TYPE_DNSKEY},
+                headers=DOH_HEADERS,
+            )
+        except httpx.RequestError:
+            return False
+        if r.status_code != 200:
+            return False
+        try:
+            payload = r.json()
+        except ValueError:
+            return False
+        if payload.get("Status", _RCODE_NOERROR) == _RCODE_NXDOMAIN:
+            return False
+        answers = payload.get("Answer") or []
+        return any(ans.get("type") == _TYPE_DNSKEY for ans in answers)
     finally:
         if own_client:
             client.close()
