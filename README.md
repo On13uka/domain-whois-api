@@ -1,13 +1,23 @@
 [![RapidAPI](https://img.shields.io/badge/RapidAPI-Live-brightgreen)](https://rapidapi.com/On13uka/api/domain-whois2)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.13-blue)](https://python.org)
-[![Version](https://img.shields.io/badge/version-2.0.0-purple)](#)
+[![Version](https://img.shields.io/badge/version-2.1.0-purple)](#)
 
 # Domain WHOIS API
 
-Unified domain intelligence: **WHOIS + DNS records + SSL certificate info** for any domain. Three free public data sources, no API key required.
+Unified domain intelligence: **WHOIS + DNS records + SSL certificate info + subdomain discovery + takeover risk scoring** for any domain. Six free public data sources, no API key required.
 
-## What's new in v2.0.0
+> **Killer differentiator:** No other free WHOIS API offers subdomain takeover risk scoring. Built on free Certificate Transparency logs (crt.sh) + CNAME fingerprinting against the MIT-licensed [EdOverflow/can-i-take-over-xyz](https://github.com/EdOverflow/can-i-take-over-xyz) fingerprint database. Targets the bug-bounty / security / recon segment.
+
+## What's new in v2.1.0
+
+- **Subdomain discovery** via crt.sh Certificate Transparency logs (opt-in, `subdomains=true`)
+- **Subdomain takeover risk scoring** — HIGH / MEDIUM / LOW / UNKNOWN per subdomain, CNAME-fingerprint based (opt-in, `takeover=true`, capped at 50 subdomains)
+- **Domain age** (`domain_age_days`, `domain_age_years`) computed from the existing RDAP registration date — always on, free
+- **First seen online** via the Internet Archive Wayback Machine CDX API — always on, best-effort
+- Additive response shape: every existing v2.0.0 field is preserved
+
+## What was new in v2.0.0
 
 - **DNS records** (A, AAAA, MX, NS, TXT, CNAME) via Cloudflare DNS-over-HTTPS
 - **SSL certificate info** (issuer, subject, validity, expiry, signature) via stdlib `ssl` + `socket`
@@ -20,15 +30,24 @@ All data sources are free and require no API key:
 
 | Source | What it provides | How |
 |---|---|---|
-| RDAP (`rdap.org`) | WHOIS: registration, expiration, registrar, nameservers, status | RFC 7483 bootstrap → authoritative registry |
+| RDAP (`rdap.org`) | WHOIS: registration, expiration, registrar, nameservers, status | RFC 7483 bootstrap -> authoritative registry |
 | Cloudflare DNS-over-HTTPS | DNS records: A, AAAA, MX, NS, TXT, CNAME | JSON wire format at `cloudflare-dns.com/dns-query` |
 | Python stdlib `ssl` + `socket` | SSL/TLS certificate: issuer, subject, validity, signature | SNI connection to `https://<domain>:443` |
+| **crt.sh** (Sectigo) | **Subdomain discovery** from public Certificate Transparency logs | `crt.sh/?q=%.{domain}&output=json` (RFC 6962 CT data, free, no key) |
+| **EdOverflow/can-i-take-over-xyz** (MIT) | **Takeover fingerprints** for dangling-CNAME detection (Heroku, GitHub Pages, S3, etc.) | Bundled + refreshed weekly from the upstream repo |
+| **Internet Archive Wayback Machine** | **First seen online** (earliest archived snapshot) | CDX API `web.archive.org/cdx/search/cdx` |
+
+### Attribution
+
+- **crt.sh** is operated by Sectigo and indexes public Certificate Transparency logs (RFC 6962). The underlying CT data is public by design; crt.sh is credited as the indexing service.
+- **EdOverflow/can-i-take-over-xyz** is MIT-licensed. The fingerprint database is bundled in this repo and refreshed weekly from upstream. See `LICENSE` terms at the upstream repo.
+- **Internet Archive** Wayback Machine is a 501(c)(3) nonprofit public service; first-seen-online is best-effort with no SLA.
 
 ## Endpoints
 
-### GET /whois?domain=example.com&dns=true&ssl=true
+### GET /whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true
 
-Returns WHOIS data (under `whois`), optional DNS records, and optional SSL certificate info.
+Returns WHOIS data (under `whois`), optional DNS records, optional SSL certificate info, optional subdomain discovery + takeover scan, and always-on domain age + first-seen-online.
 
 **Query params:**
 
@@ -37,14 +56,16 @@ Returns WHOIS data (under `whois`), optional DNS records, and optional SSL certi
 | `domain` | string | required | Domain name, e.g. `google.com` |
 | `dns` | bool | `true` | Include DNS records (A/AAAA/MX/NS/TXT/CNAME) |
 | `ssl` | bool | `true` | Include SSL certificate info |
+| `subdomains` | bool | `false` | Include subdomain discovery via crt.sh CT logs (slow, ~3-5s, opt-in) |
+| `takeover` | bool | `false` | Run takeover risk scoring on discovered subdomains (requires `subdomains=true`; expensive - one DNS call per subdomain, capped at 50) |
 
 **Example:**
 
 ```bash
-curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true"
+curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true"
 ```
 
-**Response (v2 additive shape):**
+**Response (v2.1.0 additive shape):**
 
 ```json
 {
@@ -55,6 +76,7 @@ curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true"
     "registered": "1995-08-14T04:00:00+00:00",
     "updated": "2024-09-10T09:45:04+00:00",
     "expires": "2027-08-13T04:00:00+00:00",
+    "domain_age": {"domain_age_days": 11304, "domain_age_years": 30.95},
     "registrar": {"name": "MarkMonitor Inc.", "handle": "292"},
     "nameservers": ["a.iana-servers.net", "b.iana-servers.net"],
     "secure_dns": null,
@@ -78,6 +100,49 @@ curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true"
     "days_until_expiry": 45,
     "signature_algorithm": null
   },
+  "subdomains": {
+    "count": 3,
+    "list": ["api.example.com", "staging.example.com", "www.example.com"],
+    "source": "crt.sh (Certificate Transparency)",
+    "fetched_at": "2026-07-26T15:00:00+00:00",
+    "takeover_scan": {
+      "scanned": 3,
+      "high_risk": 1,
+      "medium_risk": 1,
+      "low_risk": 1,
+      "unknown_risk": 0,
+      "findings": [
+        {
+          "subdomain": "blog.example.com",
+          "cname": "ghost-1234.herokuapp.com",
+          "takeover_risk": "HIGH",
+          "fingerprint_match": "Heroku (No such app)",
+          "evidence": "Heroku returns 'No such app' when the dyno was deleted but the CNAME still points at *.herokuapp.com."
+        },
+        {
+          "subdomain": "api.example.com",
+          "cname": "example.cloudfront.net",
+          "takeover_risk": "MEDIUM",
+          "fingerprint_match": null,
+          "evidence": "CNAME points to an external service with no known vulnerable fingerprint match."
+        },
+        {
+          "subdomain": "www.example.com",
+          "cname": null,
+          "takeover_risk": "LOW",
+          "fingerprint_match": null,
+          "evidence": "No CNAME record - not vulnerable to dangling-DNS takeover."
+        }
+      ],
+      "scanned_at": "2026-07-26T15:00:00+00:00"
+    }
+  },
+  "first_seen_online": {
+    "timestamp": "1995-08-15T00:00:00+00:00",
+    "snapshot_url": "https://web.archive.org/web/19950815000000/example.com",
+    "source": "Wayback Machine (Internet Archive)",
+    "fetched_at": "2026-07-26T15:00:00+00:00"
+  },
   "fetched_at": "2026-07-26T15:00:00+00:00"
 }
 ```
@@ -90,11 +155,35 @@ curl "https://your-app.onrender.com/whois?domain=example.com&dns=true&ssl=true"
 **Notes on `ssl`:**
 - `ssl` is `null` with a companion `ssl_error` field when port 443 is unreachable, the connection times out, or the cert cannot be read.
 - Self-signed and expired certs are still returned (with `is_expired: true`); we use an unverified context so we never reject a cert.
-- `signature_algorithm` may be `null` — Python's stdlib `getpeercert()` does not expose it on all builds.
+- `signature_algorithm` may be `null` - Python's stdlib `getpeercert()` does not expose it on all builds.
+
+**Notes on `whois.domain_age`:**
+- Always present (when RDAP returns a registration date). Computed from `whois.registered`.
+- `domain_age_years` is a float rounded to 2 decimals (e.g. `30.95`).
+- Returns `null` if RDAP has no registration date or it is unparseable.
+
+**Notes on `subdomains` (opt-in, `subdomains=true`):**
+- Sourced from crt.sh Certificate Transparency logs. ~3-5s typical, 15s hard timeout.
+- Wildcards (`*.example.com`) are stripped; only strict subdomains of the queried apex are returned.
+- Cached to disk per-domain with a 24h TTL.
+- On timeout: `subdomains: null` with `subdomains_error: "crt_sh_timeout"`.
+- On empty result (no certs): `count: 0, list: []`.
+
+**Notes on `subdomains.takeover_scan` (opt-in, `takeover=true`, requires `subdomains=true`):**
+- Scans each discovered subdomain's CNAME against the EdOverflow/can-i-take-over-xyz fingerprint DB.
+- Scores: `HIGH` (CNAME matches a vulnerable fingerprint) / `MEDIUM` (external CNAME, no match) / `LOW` (no CNAME or CNAME to same apex) / `UNKNOWN` (resolution failed).
+- Capped at **50 subdomains** to avoid abuse (one DNS call per subdomain). If the cap is hit, `note: "capped at 50 of N"` is included.
+- Fingerprints are bundled (MIT) and refreshed weekly from upstream if reachable.
+- `findings` includes every scanned subdomain (LOW included) for full auditability.
+
+**Notes on `first_seen_online` (always on, best-effort):**
+- Earliest snapshot from the Wayback Machine CDX API.
+- `null` when the domain has never been archived or the Archive is unreachable.
+- Cached for 30 days. No SLA from the Internet Archive - treat as best-effort.
 
 ### POST /batch
 
-Batch lookup up to **50 domains** in a single request. Results are returned in the same order as input, parallelized with a thread pool (10 workers) and a 30s overall timeout.
+Batch lookup up to **50 domains** in a single request. Results are returned in the same order as input, parallelized with a thread pool (10 workers) and a 30s overall timeout. Batch responses include `whois` (with `domain_age`), `dns`, and `ssl` per domain; subdomain/takeover/wayback are not included in batch results (they are slow and would blow the batch timeout).
 
 **Request body:**
 
@@ -119,7 +208,7 @@ curl -X POST "https://your-app.onrender.com/batch" \
   "results": [
     {
       "domain": "example.com",
-      "whois": {"registrar": {"name": "MarkMonitor Inc."}, "...": "..."},
+      "whois": {"registrar": {"name": "MarkMonitor Inc."}, "domain_age": {"domain_age_days": 11304, "domain_age_years": 30.95}, "...": "..."},
       "dns": {"A": ["93.184.216.34"], "...": "..."},
       "ssl": {"issuer": "Let's Encrypt", "...": "..."},
       "fetched_at": "2026-07-26T15:00:00+00:00"
@@ -157,13 +246,13 @@ curl -X POST "https://your-app.onrender.com/batch" \
 **Limits:**
 - Max 50 domains per request (hard cap, returns 422 if exceeded).
 - 10 concurrent workers.
-- 30s overall timeout per batch — long-running domains are marked `batch_timeout`.
+- 30s overall timeout per batch - long-running domains are marked `batch_timeout`.
 
 > **Deployment note:** On serverless platforms with per-function timeouts (e.g. Vercel), the batch endpoint may hit the function timeout limit before the 30s batch timeout. On Render's free web service tier this is not an issue. If deploying to Vercel, set `maxDuration` to at least 30s for the batch route, or reduce `BATCH_MAX_DOMAINS` in production.
 
 ### GET /health
 
-Returns `{"status": "ok", "version": "2.0.0"}`.
+Returns `{"status": "ok", "version": "2.1.0"}`.
 
 ### Errors
 
@@ -176,6 +265,18 @@ Returns `{"status": "ok", "version": "2.0.0"}`.
 | `too_many_domains` | 422 | Batch request exceeded 50-domain cap |
 | `empty_request` | 422 | Batch request had empty domains list |
 | `batch_timeout` | 200 (per-result) | A batch domain exceeded the overall timeout |
+| `crt_sh_timeout` | 200 (subdomains_error) | crt.sh did not respond within 15s |
+| `crt_sh_unreachable` | 200 (subdomains_error) | crt.sh network error |
+| `crt_sh_http_<code>` | 200 (subdomains_error) | crt.sh returned non-200 |
+
+## Caching
+
+| Data | TTL | Location |
+|---|---|---|
+| RDAP / DNS / SSL | none (per-request) | - |
+| Subdomains (crt.sh) | 24 hours | `data/subdomains-cache/<sha256>.json` |
+| Takeover fingerprints | 7 days | `data/takeover-fingerprints.json` |
+| First seen online (Wayback) | 30 days | `data/wayback-cache/<sha256>.json` |
 
 ## Local development
 
@@ -187,7 +288,7 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8123
 ```
 
-Run tests (no network required — all external calls are mocked):
+Run tests (no network required - all external calls are mocked):
 
 ```bash
 pytest tests/ -v
@@ -200,7 +301,7 @@ pytest tests/ -v
 3. Connect repo, Render auto-detects `render.yaml`
 4. Free tier: 750 hours/month, 15-min sleep on idle
 
-`render.yaml` is preconfigured. The batch endpoint's 30s timeout fits comfortably within Render's request timeout.
+`render.yaml` is preconfigured. The batch endpoint's 30s timeout fits comfortably within Render's request timeout. The `/whois` endpoint with `subdomains=true&takeover=true` can take up to ~20s on a domain with 50 subdomains - also within Render's free-tier request timeout.
 
 ## Available on RapidAPI
 

@@ -22,13 +22,19 @@ from pydantic import BaseModel, Field
 
 from .dns_lookup import fetch_dns_records
 from .ssl_lookup import fetch_ssl_info
+from .subdomain_lookup import fetch_subdomains
+from .takeover_check import scan_takeover, TAKEOVER_MAX_SUBDOMAINS
+from .wayback_lookup import fetch_first_seen_online
 
 logger = logging.getLogger("domain-whois")
 
 app = FastAPI(
     title="Domain WHOIS API",
-    description="Unified WHOIS data + DNS records + SSL certificate info for any domain.",
-    version="2.0.0",
+    description=(
+        "Unified WHOIS data + DNS records + SSL certificate info + subdomain "
+        "discovery + takeover risk scoring for any domain."
+    ),
+    version="2.1.0",
 )
 
 RDAP_BOOTSTRAP = "https://rdap.org/domain/{domain}"
@@ -118,6 +124,54 @@ def _normalize(domain):
     return domain
 
 
+def _domain_age(registered_iso: str | None) -> dict[str, int | float | None] | None:
+    """Compute domain age from an RDAP registration date.
+
+    Returns {"domain_age_days": int, "domain_age_years": float} or None if the
+    registration date is missing or unparseable. `domain_age_years` is a float
+    to two decimals (e.g. 30.92) - convenient for display and filtering.
+    """
+    if not registered_iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(registered_iso.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    delta = datetime.now(timezone.utc) - dt
+    if delta.total_seconds() < 0:
+        return None
+    days = delta.days
+    years = round(days / 365.25, 2)
+    return {"domain_age_days": days, "domain_age_years": years}
+
+
+def _fetch_subdomains_blocking(domain: str) -> dict | None:
+    """Blocking subdomain fetch (runs in thread). Returns dict or None."""
+    try:
+        return fetch_subdomains(domain)
+    except Exception as e:
+        logger.warning("subdomain fetch failed for %s: %s", domain, e)
+        return {"error": f"subdomain_fetch_failed: {e}"}
+
+
+def _fetch_first_seen_blocking(domain: str) -> dict | None:
+    """Blocking Wayback first-seen fetch (runs in thread)."""
+    try:
+        return fetch_first_seen_online(domain)
+    except Exception as e:
+        logger.warning("wayback fetch failed for %s: %s", domain, e)
+        return None
+
+
+def _run_takeover_blocking(subdomains: list[str], apex: str) -> dict | None:
+    """Blocking takeover scan (runs in thread)."""
+    try:
+        return scan_takeover(subdomains, apex)
+    except Exception as e:
+        logger.warning("takeover scan failed for %s: %s", apex, e)
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # Fetchers
 # --------------------------------------------------------------------------- #
@@ -169,12 +223,14 @@ def _fetch_ssl_blocking(domain):
 # Response builders
 # --------------------------------------------------------------------------- #
 def _build_whois(domain, rdap):
+    registered = _iso(_first(rdap.get("events", []), "registration"))
     return {
         "handle": rdap.get("handle"),
         "status": rdap.get("status", []) or [],
-        "registered": _iso(_first(rdap.get("events", []), "registration")),
+        "registered": registered,
         "updated": _iso(_first(rdap.get("events", []), "last changed")),
         "expires": _iso(_first(rdap.get("events", []), "expiration")),
+        "domain_age": _domain_age(registered),
         "registrar": _find_registrar(rdap),
         "nameservers": _nameservers(rdap),
         "secure_dns": _secure_dns(rdap),
@@ -183,7 +239,37 @@ def _build_whois(domain, rdap):
     }
 
 
-def _build_response(domain, rdap, *, include_dns, include_ssl):
+def _fetch_subdomains_blocking(domain: str) -> dict[str, Any] | None:
+    """Blocking subdomain fetch (runs in thread). Returns dict or None."""
+    try:
+        result = fetch_subdomains(domain)
+    except Exception as e:
+        logger.warning("subdomain fetch failed for %s: %s", domain, e)
+        return None
+    if isinstance(result, dict) and "error" in result:
+        return {"_error": result["error"]}
+    return result
+
+
+def _fetch_wayback_blocking(domain: str) -> dict[str, Any] | None:
+    """Blocking Wayback first-seen fetch (runs in thread). Best-effort."""
+    try:
+        return fetch_first_seen_online(domain)
+    except Exception as e:
+        logger.info("wayback fetch failed for %s: %s", domain, e)
+        return None
+
+
+def _build_response(
+    domain,
+    rdap,
+    *,
+    include_dns,
+    include_ssl,
+    include_subdomains=False,
+    include_takeover=False,
+    include_wayback=True,
+):
     whois = _build_whois(domain, rdap)
     response: dict[str, Any] = {
         "domain": rdap.get("ldhName", domain).lower(),
@@ -199,6 +285,37 @@ def _build_response(domain, rdap, *, include_dns, include_ssl):
             response["ssl_error"] = ssl_info["_error"]
         else:
             response["ssl"] = ssl_info
+    if include_subdomains:
+        subs = _fetch_subdomains_blocking(domain)
+        if subs is None:
+            response["subdomains"] = None
+            response["subdomains_error"] = "subdomain_fetch_failed"
+        elif isinstance(subs, dict) and "_error" in subs:
+            response["subdomains"] = None
+            response["subdomains_error"] = subs["_error"]
+        else:
+            sub_data = subs or {"count": 0, "list": []}
+            if include_takeover and sub_data.get("list"):
+                try:
+                    sub_data["takeover_scan"] = scan_takeover(
+                        sub_data["list"], domain
+                    )
+                except Exception as e:
+                    logger.warning("takeover scan failed for %s: %s", domain, e)
+                    sub_data["takeover_scan"] = {"error": f"takeover_scan_failed: {e}"}
+            elif include_takeover:
+                sub_data["takeover_scan"] = {
+                    "scanned": 0,
+                    "high_risk": 0,
+                    "medium_risk": 0,
+                    "low_risk": 0,
+                    "unknown_risk": 0,
+                    "findings": [],
+                    "note": "no subdomains to scan",
+                }
+            response["subdomains"] = sub_data
+    if include_wayback:
+        response["first_seen_online"] = _fetch_wayback_blocking(domain)
     return response
 
 
@@ -220,9 +337,9 @@ async def api_error_handler(request, exc):
 async def root():
     return {
         "name": "Domain WHOIS API",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "endpoints": {
-            "lookup": "/whois?domain=example.com&dns=true&ssl=true",
+            "lookup": "/whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true",
             "batch": "POST /batch {\"domains\": [\"example.com\", ...]}",
             "health": "/health",
         },
@@ -231,13 +348,16 @@ async def root():
             "RDAP (rdap.org) - WHOIS",
             "Cloudflare DNS-over-HTTPS - DNS records",
             "stdlib ssl + socket - SSL/TLS certificate info",
+            "crt.sh - subdomain discovery (Certificate Transparency logs)",
+            "EdOverflow/can-i-take-over-xyz (MIT) - takeover fingerprints",
+            "Internet Archive Wayback Machine - first seen online",
         ],
     }
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.0.0"}
+    return {"status": "ok", "version": "2.1.0"}
 
 
 @app.get("/whois")
@@ -245,10 +365,29 @@ async def whois(
     domain: str = Query(..., description="Domain name, e.g. google.com"),
     dns: bool = Query(True, description="Include DNS records (A/AAAA/MX/NS/TXT/CNAME)"),
     ssl: bool = Query(True, description="Include SSL certificate info"),
+    subdomains: bool = Query(
+        False,
+        description="Include subdomain discovery via crt.sh CT logs (slow, ~3-5s, opt-in)",
+    ),
+    takeover: bool = Query(
+        False,
+        description=(
+            "Run takeover risk scoring on discovered subdomains (requires "
+            "subdomains=true; expensive - one DNS call per subdomain, capped "
+            f"at {TAKEOVER_MAX_SUBDOMAINS})"
+        ),
+    ),
 ):
     dom = _normalize(domain)
     rdap = await _fetch_rdap(dom)
-    return _build_response(dom, rdap, include_dns=dns, include_ssl=ssl)
+    return _build_response(
+        dom,
+        rdap,
+        include_dns=dns,
+        include_ssl=ssl,
+        include_subdomains=subdomains,
+        include_takeover=takeover,
+    )
 
 
 def _lookup_one(domain: str, include_dns: bool, include_ssl: bool) -> dict[str, Any]:

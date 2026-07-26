@@ -382,8 +382,357 @@ def test_batch_rejects_too_many_domains(client):
 
 
 def test_health(client):
-    """Sanity: health endpoint reports version 2.0.0."""
+    """Sanity: health endpoint reports version 2.1.0."""
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
-    assert r.json()["version"] == "2.0.0"
+    assert r.json()["version"] == "2.1.0"
+
+
+# --------------------------------------------------------------------------- #
+# v2.1.0 - subdomain discovery + takeover risk + domain age + first seen online
+# --------------------------------------------------------------------------- #
+# crt.sh fixture: two records, the second with newline-separated SANs.
+CRT_SH_FIXTURE = [
+    {
+        "issuer_ca_id": 1,
+        "issuer_name": "Let's Encrypt",
+        "common_name": "www.example.com",
+        "name_value": "www.example.com",
+        "id": 100,
+        "entry_timestamp": "2026-01-01T00:00:00Z",
+        "not_before": "2026-01-01T00:00:00",
+        "not_after": "2026-04-01T00:00:00",
+        "serial_number": "ABC",
+    },
+    {
+        "issuer_ca_id": 1,
+        "issuer_name": "Let's Encrypt",
+        "common_name": "api.example.com",
+        "name_value": "api.example.com\nstaging.example.com\n*.example.com",
+        "id": 101,
+        "entry_timestamp": "2026-02-01T00:00:00Z",
+        "not_before": "2026-02-01T00:00:00",
+        "not_after": "2026-05-01T00:00:00",
+        "serial_number": "DEF",
+    },
+]
+
+# Wayback CDX fixture: header row + one earliest capture.
+WAYBACK_CDX_FIXTURE = [
+    ["timestamp", "original"],
+    ["19950815000000", "example.com"],
+]
+
+
+def _crt_sh_response(payload, status_code=200):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = payload
+    return resp
+
+
+def _patch_crt_sh(monkeypatch, payload=None, status_code=200, error=None):
+    """Patch fetch_subdomains at the app.main import boundary.
+
+    Going through the httpx.Client layer is fragile because subdomain_lookup
+    and wayback_lookup share the same httpx module object, so patching
+    httpx.Client for one clobbers the other. Instead we replace the function
+    directly with one that returns the canned result.
+    """
+    import app.main as main_mod
+    import app.subdomain_lookup as sub
+
+    if error is not None:
+        # Map common httpx exception classes to error codes the way
+        # fetch_subdomains would return.
+        err_name = type(error).__name__
+        code = {"TimeoutException": "crt_sh_timeout"}.get(err_name, "crt_sh_unreachable")
+        def fake_fetch(domain):
+            return {"error": code}
+        monkeypatch.setattr(main_mod, "fetch_subdomains", fake_fetch)
+        return
+
+    def fake_fetch(domain):
+        data = sub._parse_crt_sh(payload or [], domain)
+        return {
+            "count": len(data),
+            "list": data,
+            "source": "crt.sh (Certificate Transparency)",
+            "fetched_at": "2026-01-01T00:00:00+00:00",
+        }
+    monkeypatch.setattr(main_mod, "fetch_subdomains", fake_fetch)
+
+
+class _FakeClientCtx:
+    """A stand-in for httpx.Client(...) context manager with a patched .get."""
+
+    def __init__(self, get):
+        self._get = get
+
+    def __call__(self, *a, **kw):
+        inst = MagicMock()
+        inst.get = MagicMock(side_effect=self._get)
+        inst.__enter__.return_value = inst
+        inst.__exit__.return_value = False
+        return inst
+
+
+def _patch_wayback(monkeypatch, payload=None, status_code=200, error=None):
+    """Patch fetch_first_seen_online at the app.main import boundary."""
+    import app.main as main_mod
+    import app.wayback_lookup as wb
+
+    if payload is None or status_code != 200:
+        monkeypatch.setattr(main_mod, "fetch_first_seen_online", lambda domain: None)
+        return
+
+    iso = wb._parse_cdx_timestamp(payload[1][0])
+    original = payload[1][1] if len(payload[1]) > 1 else "example.com"
+    ts = payload[1][0]
+    data = {
+        "timestamp": iso,
+        "snapshot_url": f"https://web.archive.org/web/{ts}/{original}",
+        "source": "Wayback Machine (Internet Archive)",
+        "fetched_at": "2026-01-01T00:00:00+00:00",
+    }
+    monkeypatch.setattr(main_mod, "fetch_first_seen_online", lambda domain: data)
+
+
+def _patch_takeover_fingerprints(monkeypatch, fingerprints=None):
+    """Force takeover_check to use the bundled builtin fingerprints (no network)."""
+    import app.takeover_check as tc
+
+    if fingerprints is None:
+        fingerprints = tc.BUILTIN_FINGERPRINTS
+    monkeypatch.setattr(tc, "_ensure_fingerprints", lambda: fingerprints)
+
+
+def _patch_cname_resolver(monkeypatch, cname_map, error_set=None):
+    """Patch fetch_dns_records inside takeover_check to return canned CNAMEs."""
+    import app.takeover_check as tc
+
+    error_set = error_set or set()
+
+    def fake_fetch(subdomain):
+        sd = subdomain.lower()
+        if sd in error_set:
+            return {"error": "dns_lookup_failed"}
+        target = cname_map.get(sd)
+        if target is None:
+            return {"A": [], "CNAME": None}
+        return {"A": [], "CNAME": [target]}
+
+    monkeypatch.setattr(tc, "fetch_dns_records", fake_fetch)
+
+
+def test_subdomains_via_crt_sh(client, monkeypatch):
+    """crt.sh returns a deduplicated list of subdomains."""
+    _patch_crt_sh(monkeypatch, payload=CRT_SH_FIXTURE)
+    # Suppress wayback network call for this test.
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get(
+            "/whois",
+            params={"domain": "example.com", "dns": "false", "ssl": "false", "subdomains": "true"},
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "subdomains" in body
+    subs = body["subdomains"]
+    assert subs["count"] == 3
+    # Wildcard *.example.com is stripped; apex example.com excluded.
+    assert set(subs["list"]) == {"api.example.com", "staging.example.com", "www.example.com"}
+    assert subs["source"] == "crt.sh (Certificate Transparency)"
+    assert "fetched_at" in subs
+
+
+def test_subdomains_crt_sh_empty(client, monkeypatch):
+    """crt.sh returns an empty array (no certs) -> count 0, list []."""
+    _patch_crt_sh(monkeypatch, payload=[])
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get(
+            "/whois",
+            params={"domain": "nocerts.example", "dns": "false", "ssl": "false", "subdomains": "true"},
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["subdomains"]["count"] == 0
+    assert body["subdomains"]["list"] == []
+
+
+def test_subdomains_crt_sh_timeout(client, monkeypatch):
+    """crt.sh timeout -> subdomains: null + subdomains_error: crt_sh_timeout."""
+    import httpx as _httpx
+    _patch_crt_sh(monkeypatch, error=_httpx.TimeoutException("timed out"))
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get(
+            "/whois",
+            params={"domain": "slow.example", "dns": "false", "ssl": "false", "subdomains": "true"},
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["subdomains"] is None
+    assert body["subdomains_error"] == "crt_sh_timeout"
+
+
+def test_takeover_high_risk_heroku(client, monkeypatch):
+    """Subdomain with CNAME to *.herokuapp.com -> HIGH takeover_risk."""
+    _patch_crt_sh(monkeypatch, payload=[
+        {"common_name": "blog.example.com", "name_value": "blog.example.com"},
+    ])
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+    _patch_takeover_fingerprints(monkeypatch)
+    _patch_cname_resolver(monkeypatch, {"blog.example.com": "ghost-1234.herokuapp.com"})
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get(
+            "/whois",
+            params={
+                "domain": "example.com",
+                "dns": "false",
+                "ssl": "false",
+                "subdomains": "true",
+                "takeover": "true",
+            },
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    scan = body["subdomains"]["takeover_scan"]
+    assert scan["scanned"] == 1
+    assert scan["high_risk"] == 1
+    finding = scan["findings"][0]
+    assert finding["subdomain"] == "blog.example.com"
+    assert finding["cname"] == "ghost-1234.herokuapp.com"
+    assert finding["takeover_risk"] == "HIGH"
+    assert "heroku" in finding["fingerprint_match"].lower()
+
+
+def test_takeover_low_risk_no_cname(client, monkeypatch):
+    """Subdomain with no CNAME record -> LOW takeover_risk."""
+    _patch_crt_sh(monkeypatch, payload=[
+        {"common_name": "www.example.com", "name_value": "www.example.com"},
+    ])
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+    _patch_takeover_fingerprints(monkeypatch)
+    _patch_cname_resolver(monkeypatch, {})  # no CNAME for www.example.com
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get(
+            "/whois",
+            params={
+                "domain": "example.com",
+                "dns": "false",
+                "ssl": "false",
+                "subdomains": "true",
+                "takeover": "true",
+            },
+        )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    scan = body["subdomains"]["takeover_scan"]
+    assert scan["low_risk"] == 1
+    assert scan["high_risk"] == 0
+    finding = scan["findings"][0]
+    assert finding["takeover_risk"] == "LOW"
+    assert finding["cname"] is None
+
+
+def test_domain_age_from_rdap(client, monkeypatch):
+    """domain_age is computed from the RDAP registered date and always present."""
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM  # registered 1995-08-14
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get("/whois", params={"domain": "example.com", "dns": "false", "ssl": "false"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    age = body["whois"]["domain_age"]
+    assert age is not None
+    # Registered 1995-08-14 -> ~30+ years as of 2026.
+    assert age["domain_age_years"] >= 30
+    assert age["domain_age_days"] >= 30 * 365
+    assert age["domain_age_days"] < 40 * 365
+
+
+def test_first_seen_online_via_wayback(client, monkeypatch):
+    """Wayback CDX returns earliest snapshot; first_seen_online populated."""
+    _patch_wayback(monkeypatch, payload=WAYBACK_CDX_FIXTURE)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get("/whois", params={"domain": "example.com", "dns": "false", "ssl": "false"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    fso = body["first_seen_online"]
+    assert fso is not None
+    assert fso["timestamp"].startswith("1995-08-15")
+    assert "web.archive.org" in fso["snapshot_url"]
+    assert fso["source"] == "Wayback Machine (Internet Archive)"
+
+
+def test_first_seen_online_none_when_unreachable(client, monkeypatch):
+    """Wayback 503 -> first_seen_online: null (graceful degradation)."""
+    _patch_wayback(monkeypatch, payload=None, status_code=503)
+
+    async def fake_rdap(domain):
+        return RDAP_EXAMPLE_COM
+
+    with patch("app.main._fetch_rdap", side_effect=fake_rdap), \
+         patch("app.main.fetch_dns_records", side_effect=make_dns_map_fetcher({})), \
+         patch("app.main.fetch_ssl_info", side_effect=make_ssl_fetcher({})):
+        r = client.get("/whois", params={"domain": "example.com", "dns": "false", "ssl": "false"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["first_seen_online"] is None
+
+
+def test_takeover_caps_at_50(monkeypatch):
+    """scan_takeover caps the scanned list at TAKEOVER_MAX_SUBDOMAINS."""
+    from app.takeover_check import scan_takeover, TAKEOVER_MAX_SUBDOMAINS
+
+    subs = [f"sub{i}.example.com" for i in range(60)]
+    _patch_takeover_fingerprints(monkeypatch)
+    _patch_cname_resolver(monkeypatch, {})  # all LOW
+
+    result = scan_takeover(subs, "example.com")
+    assert result["scanned"] == TAKEOVER_MAX_SUBDOMAINS
+    assert "capped at 50" in result["note"]
