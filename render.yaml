@@ -8,3 +8,5 @@
     envVars:
       - key: PYTHON_VERSION
         value: 3.13.2
+    healthCheckPath: /health
+    autoDeploy: true
