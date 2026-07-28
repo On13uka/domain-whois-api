@@ -26,6 +26,8 @@ from .subdomain_lookup import fetch_subdomains
 from .takeover_check import scan_takeover, TAKEOVER_MAX_SUBDOMAINS
 from .wayback_lookup import fetch_first_seen_online
 from .email_security import fetch_email_security, EMAIL_SECURITY_OVERALL_TIMEOUT
+from . import history as _history
+from . import history as _history
 
 logger = logging.getLogger("domain-whois")
 
@@ -331,6 +333,19 @@ def _build_response(
             response["subdomains"] = sub_data
     if include_wayback:
         response["first_seen_online"] = _fetch_wayback_blocking(domain)
+    # Time-travel capture: persist today's snapshot for any non-null metric.
+    # Best-effort: never raises, never blocks the response. Builds a growing
+    # historical record for the /history endpoint.
+    try:
+        ip_geo = None  # IP geo is fetched by ip-geolocation-api, not here.
+        _history.capture_snapshot(
+            response.get("domain") or domain,
+            email_security=response.get("email_security"),
+            subdomains=response.get("subdomains"),
+            ip_geo=ip_geo,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.debug("history capture failed for %s: %s", domain, e)
     return response
 
 
@@ -542,3 +557,28 @@ async def batch(req: BatchRequest):
                     }
 
     return {"results": results}
+
+
+# --------------------------------------------------------------------------- #
+# Time-travel endpoint: historical snapshots of email_security / subdomains /
+# ip_geo for a domain. Snapshots are captured by _build_response on each /whois
+# call (see history.py). This endpoint just reads them back.
+# --------------------------------------------------------------------------- #
+@app.get("/history")
+async def history(
+    domain: str = Query(..., description="Domain to look up history for, e.g. example.com"),
+    metric: str = Query(
+        ...,
+        description="Which metric to retrieve history for: email_security | subdomains | ip_geo",
+    ),
+    limit: int = Query(50, description="Maximum number of snapshots to return (newest first)", ge=1, le=365),
+):
+    """Return historical snapshots for a domain + metric pair."""
+    try:
+        dom = _normalize(domain)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(status_code=422, content={"error": {"code": "invalid_domain", "message": str(e)}})
+    result = _history.get_history(dom, metric, limit=limit)
+    if "error" in result:
+        return JSONResponse(status_code=422, content={"error": {"code": "invalid_metric", "message": result["error"]}})
+    return result
