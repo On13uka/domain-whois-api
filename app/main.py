@@ -334,15 +334,18 @@ def _build_response(
     if include_wayback:
         response["first_seen_online"] = _fetch_wayback_blocking(domain)
     # Time-travel capture: persist today's snapshot for any non-null metric.
-    # Best-effort: never raises, never blocks the response. Builds a growing
-    # historical record for the /history endpoint.
+    # Best-effort: runs in a background thread (asyncio.to_thread) so it never
+    # blocks the response. Builds a growing historical record for /history.
     try:
+        import asyncio as _aio
         ip_geo = None  # IP geo is fetched by ip-geolocation-api, not here.
-        _history.capture_snapshot(
+        _aio.get_event_loop().run_in_executor(
+            None,
+            _history.capture_snapshot,
             response.get("domain") or domain,
-            email_security=response.get("email_security"),
-            subdomains=response.get("subdomains"),
-            ip_geo=ip_geo,
+            response.get("email_security"),
+            response.get("subdomains"),
+            ip_geo,
         )
     except Exception as e:  # noqa: BLE001
         logger.debug("history capture failed for %s: %s", domain, e)
