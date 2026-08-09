@@ -45,7 +45,7 @@ CACHE_DIR = os.environ.get(
 MAX_SNAPSHOTS_PER_METRIC = int(os.environ.get("WHOIS_HISTORY_MAX", "365"))
 
 # Metrics we know how to snapshot.
-SUPPORTED_METRICS = ("email_security", "subdomains", "ip_geo")
+SUPPORTED_METRICS = ("email_security", "subdomains", "ip_geo", "whois", "ssl_cert")
 
 
 # --------------------------------------------------------------------------- #
@@ -103,6 +103,8 @@ def capture_snapshot(
     email_security: dict[str, Any] | None,
     subdomains: dict[str, Any] | None,
     ip_geo: dict[str, Any] | None,
+    whois: dict[str, Any] | None = None,
+    ssl_cert: dict[str, Any] | None = None,
 ) -> None:
     """Persist today's snapshot for any non-null metric.
 
@@ -115,6 +117,8 @@ def capture_snapshot(
         ("email_security", email_security),
         ("subdomains", subdomains),
         ("ip_geo", ip_geo),
+        ("whois", whois),
+        ("ssl_cert", ssl_cert),
     )
     for metric, data in pairs:
         if data is None:

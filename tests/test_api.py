@@ -382,11 +382,11 @@ def test_batch_rejects_too_many_domains(client):
 
 
 def test_health(client):
-    """Sanity: health endpoint reports version 2.2.0."""
+    """Sanity: health endpoint reports version 2.3.0."""
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
-    assert r.json()["version"] == "2.2.0"
+    assert r.json()["version"] == "2.3.0"
 
 
 # --------------------------------------------------------------------------- #

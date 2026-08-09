@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Query, Request
+from fastapi import Body, FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -26,20 +26,29 @@ from .subdomain_lookup import fetch_subdomains
 from .takeover_check import scan_takeover, TAKEOVER_MAX_SUBDOMAINS
 from .wayback_lookup import fetch_first_seen_online
 from .email_security import fetch_email_security, EMAIL_SECURITY_OVERALL_TIMEOUT
+from . import domain_graph as _domain_graph
 from . import history as _history
-from . import history as _history
+from . import headers
+from . import idempotency
+from . import watchers as _watchers
 
 logger = logging.getLogger("domain-whois")
+
+VERSION = "2.3.0"
 
 app = FastAPI(
     title="Domain WHOIS API",
     description=(
         "Unified WHOIS data + DNS records + SSL certificate info + subdomain "
         "discovery + takeover risk scoring + email-security posture score "
-        "(SPF/DMARC/DKIM/DNSSEC/MTA-STS) for any domain."
+        "(SPF/DMARC/DKIM/DNSSEC/MTA-STS) + fused 0-100 threat score for any domain."
     ),
-    version="2.2.0",
+    version=VERSION,
 )
+
+# v1.4: Idempotency key middleware for POST endpoints.
+app.middleware("http")(idempotency.idempotency_middleware)
+app.middleware("http")(headers.headers_middleware)
 
 RDAP_BOOTSTRAP = "https://rdap.org/domain/{domain}"
 _DOMAIN_RE = re.compile(
@@ -96,6 +105,83 @@ def _find_registrar(rdap):
                     name = field[3]
             return {"name": name, "handle": ent.get("handle")}
     return None
+
+
+def _find_registrant(rdap):
+    """Extract registrant info from RDAP entities, detecting GDPR redaction.
+
+    Returns {"name": str|None, "email": str|None, "phone": str|None,
+             "country": str|None, "privacy_protected": bool}.
+
+    GDPR-redacted RDAP responses either omit the registrant entity entirely,
+    or include it with placeholder values like "REDACTED FOR PRIVACY",
+    "StatutoryMasking", "REDACTED - VISIT WWW.ICANN.ORG", etc. We detect
+    these patterns and set privacy_protected=True so the caller knows the
+    registrant data is not available (not an error, just privacy).
+    """
+    result = {
+        "name": None,
+        "email": None,
+        "phone": None,
+        "country": None,
+        "privacy_protected": False,
+    }
+    # Find the registrant entity (role = "registrant" or "administrative").
+    registrant_ent = None
+    for ent in rdap.get("entities", []) or []:
+        roles = ent.get("roles", []) or []
+        if "registrant" in roles or "administrative" in roles:
+            registrant_ent = ent
+            break
+    if not registrant_ent:
+        # No registrant entity at all — likely GDPR-redacted.
+        result["privacy_protected"] = True
+        return result
+
+    # Parse vCard for name, email, phone, country.
+    vcard_arr = registrant_ent.get("vcardArray")
+    vcard = vcard_arr[1] if isinstance(vcard_arr, list) and len(vcard_arr) > 1 else []
+    for field in vcard:
+        if not field or len(field) < 4:
+            continue
+        key = field[0]
+        val = field[3]
+        if key == "fn":
+            result["name"] = val
+        elif key == "email":
+            result["email"] = val
+        elif key == "tel":
+            result["phone"] = val
+        elif key == "adr":
+            # adr value is a structured array; country is typically the
+            # last element (index 6 in the vCard adr spec).
+            if isinstance(val, list) and len(val) >= 7:
+                result["country"] = val[6] or (val[3] if len(val) > 3 else None)
+
+    # Detect GDPR redaction patterns in the extracted values.
+    redaction_patterns = [
+        "redacted for privacy",
+        "redacted",
+        "statutorymasking",
+        "privacy guard",
+        "whois privacy",
+        "domains by proxy",
+        "perfect privacy",
+        "withheld for privacy",
+        "visit www.icann.org",
+        "data protected",
+        "not disclosed",
+        "redacted for privacy - visit",
+    ]
+    all_values = " ".join(
+        str(v or "").lower() for v in [result["name"], result["email"], result["country"]]
+    )
+    for pattern in redaction_patterns:
+        if pattern in all_values:
+            result["privacy_protected"] = True
+            break
+
+    return result
 
 
 def _nameservers(rdap):
@@ -237,6 +323,7 @@ def _fetch_ssl_blocking(domain):
 # --------------------------------------------------------------------------- #
 def _build_whois(domain, rdap):
     registered = _iso(_first(rdap.get("events", []), "registration"))
+    registrant = _find_registrant(rdap)
     return {
         "handle": rdap.get("handle"),
         "status": rdap.get("status", []) or [],
@@ -245,6 +332,8 @@ def _build_whois(domain, rdap):
         "expires": _iso(_first(rdap.get("events", []), "expiration")),
         "domain_age": _domain_age(registered),
         "registrar": _find_registrar(rdap),
+        "registrant": registrant,
+        "privacy_protected": registrant.get("privacy_protected", False),
         "nameservers": _nameservers(rdap),
         "secure_dns": _secure_dns(rdap),
         "rdap_conformance": rdap.get("rdapConformance", []) or [],
@@ -283,12 +372,29 @@ def _build_response(
     include_takeover=False,
     include_wayback=True,
     include_email_security=False,
+    include_graph=False,
 ):
     whois = _build_whois(domain, rdap)
+    # Compose threat explanation from available signals.
+    threat_parts: list[str] = []
+    domain_age = whois.get("domain_age") or {}
+    age_days = domain_age.get("domain_age_days") if isinstance(domain_age, dict) else None
+    if age_days is not None and age_days < 30:
+        threat_parts.append(f"new domain ({age_days}d old)")
+    if whois.get("privacy_protected"):
+        threat_parts.append("WHOIS privacy protected")
     response: dict[str, Any] = {
         "domain": rdap.get("ldhName", domain).lower(),
         "whois": whois,
+        "threat_explanation": "; ".join(threat_parts) if threat_parts else "no significant threat indicators",
+        "provenance": {
+            "whois": {"source": "RDAP (rdap.org)", "confidence": 0.95},
+            "dns": {"source": "Cloudflare DNS-over-HTTPS", "confidence": 0.99},
+            "ssl": {"source": "stdlib ssl + socket", "confidence": 0.95},
+            "subdomains": {"source": "crt.sh + HackerTarget + RapidDNS", "confidence": 0.85},
+        },
         "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "version": VERSION,
     }
     if include_dns:
         response["dns"] = _fetch_dns_blocking(domain)
@@ -333,6 +439,30 @@ def _build_response(
             response["subdomains"] = sub_data
     if include_wayback:
         response["first_seen_online"] = _fetch_wayback_blocking(domain)
+    # v2.3: Threat score fusion - unified 0-100 score from all gathered signals.
+    # Pure function over the already-fetched whois/ssl/subdomains/email_security
+    # dicts, so it adds no latency. Included in every response (additive field).
+    try:
+        from . import threat_score
+        response["threat_score"] = threat_score.compute_threat_score(
+            whois=whois,
+            ssl=response.get("ssl"),
+            ssl_error=response.get("ssl_error"),
+            subdomains=response.get("subdomains"),
+            email_security=response.get("email_security"),
+        )
+    except Exception as e:
+        logger.debug("threat score computation failed for %s: %s", domain, e)
+    # v2.3: Domain graph - related domains by registrant org (opt-in, slow).
+    # Uses crt.sh CT-log search by certificate organizationName. Degrades to
+    # an empty graph when the registrant is privacy-protected or unknown.
+    if include_graph:
+        try:
+            response["domain_graph"] = _domain_graph.build_domain_graph(
+                response.get("domain") or domain, whois,
+            )
+        except Exception as e:
+            logger.debug("domain graph build failed for %s: %s", domain, e)
     # Time-travel capture: persist today's snapshot for any non-null metric.
     # Best-effort: runs in a background thread (asyncio.to_thread) so it never
     # blocks the response. Builds a growing historical record for /history.
@@ -346,6 +476,8 @@ def _build_response(
             response.get("email_security"),
             response.get("subdomains"),
             ip_geo,
+            response.get("whois"),
+            response.get("ssl"),
         )
     except Exception as e:  # noqa: BLE001
         logger.debug("history capture failed for %s: %s", domain, e)
@@ -357,9 +489,21 @@ def _build_response(
 # --------------------------------------------------------------------------- #
 @app.exception_handler(APIError)
 async def api_error_handler(request, exc):
+    import uuid as _uuid
+    request_id = request.headers.get("x-request-id") or str(_uuid.uuid4())
+    retry_after = 60 if exc.status_code == 429 else None
     return JSONResponse(
         status_code=exc.status_code,
-        content={"error": {"code": exc.code, "message": exc.message}},
+        content={
+            "error": {
+                "code": exc.code,
+                "message": exc.message,
+                "retry_after": retry_after,
+                "docs_url": "https://github.com/On13uka/domain-whois-api#readme",
+                "request_id": request_id,
+            }
+        },
+        headers={"X-Request-Id": request_id},
     )
 
 
@@ -370,7 +514,7 @@ async def api_error_handler(request, exc):
 async def root():
     return {
         "name": "Domain WHOIS API",
-        "version": "2.2.0",
+        "version": VERSION,
         "endpoints": {
             "lookup": "/whois?domain=example.com&dns=true&ssl=true&subdomains=true&takeover=true&email_security=true",
             "batch": "POST /batch {\"domains\": [\"example.com\", ...]}",
@@ -391,7 +535,7 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.2.0"}
+    return {"status": "ok", "version": VERSION}
 
 
 @app.get("/whois")
@@ -420,6 +564,15 @@ async def whois(
             "Not available in /batch."
         ),
     ),
+    graph: bool = Query(
+        False,
+        description=(
+            "Build a domain graph: find related domains registered by the "
+            "same organization (via crt.sh CT-log search by cert organization). "
+            "Opt-in - slow (~3-15s). Returns empty graph if WHOIS is "
+            "privacy-protected."
+        ),
+    ),
 ):
     dom = _normalize(domain)
     rdap = await _fetch_rdap(dom)
@@ -431,6 +584,7 @@ async def whois(
         include_subdomains=subdomains,
         include_takeover=takeover,
         include_email_security=email_security,
+        include_graph=graph,
     )
 
 
@@ -449,24 +603,29 @@ def _lookup_one(domain: str, include_dns: bool, include_ssl: bool) -> dict[str, 
         if r.status_code == 404:
             return {
                 "domain": dom,
+                "status": "error",
                 "error": {"code": "domain_not_found", "message": f"Domain '{dom}' not found in RDAP"},
             }
         if r.status_code != 200:
             return {
                 "domain": dom,
+                "status": "error",
                 "error": {"code": "rdap_error", "message": f"RDAP returned {r.status_code}"},
             }
         rdap = r.json()
     except Exception as e:
         return {
             "domain": dom,
+            "status": "error",
             "error": {"code": "rdap_unreachable", "message": f"RDAP fetch failed: {e}"},
         }
 
     response: dict[str, Any] = {
         "domain": rdap.get("ldhName", dom).lower(),
         "whois": _build_whois(dom, rdap),
+        "status": "ok",
         "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "version": VERSION,
     }
     if include_dns:
         try:
@@ -521,6 +680,7 @@ async def batch(req: BatchRequest):
         except APIError as e:
             results[i] = {
                 "domain": raw,
+                "status": "error",
                 "error": {"code": e.code, "message": e.message},
             }
 
@@ -538,6 +698,7 @@ async def batch(req: BatchRequest):
                     # Past overall timeout - mark remaining as timed out.
                     results[idx] = {
                         "domain": normalized[idx][1] if idx < len(normalized) else None,
+                        "status": "error",
                         "error": {"code": "batch_timeout", "message": "exceeded overall batch timeout"},
                     }
                     continue
@@ -546,6 +707,7 @@ async def batch(req: BatchRequest):
                 except Exception as e:
                     results[idx] = {
                         "domain": normalized[idx][1],
+                        "status": "error",
                         "error": {"code": "lookup_failed", "message": str(e)},
                     }
                 # Polite jitter to avoid hammering upstream.
@@ -559,7 +721,7 @@ async def batch(req: BatchRequest):
                         "error": {"code": "batch_timeout", "message": "exceeded overall batch timeout"},
                     }
 
-    return {"results": results}
+    return {"results": results, "version": VERSION}
 
 
 # --------------------------------------------------------------------------- #
@@ -572,7 +734,7 @@ async def history(
     domain: str = Query(..., description="Domain to look up history for, e.g. example.com"),
     metric: str = Query(
         ...,
-        description="Which metric to retrieve history for: email_security | subdomains | ip_geo",
+        description="Which metric to retrieve history for: email_security | subdomains | ip_geo | whois | ssl_cert",
     ),
     limit: int = Query(50, description="Maximum number of snapshots to return (newest first)", ge=1, le=365),
 ):
@@ -585,3 +747,97 @@ async def history(
     if "error" in result:
         return JSONResponse(status_code=422, content={"error": {"code": "invalid_metric", "message": result["error"]}})
     return result
+
+
+# --------------------------------------------------------------------------- #
+# Domain graph endpoint: related domains by registrant org (P3.16).
+# --------------------------------------------------------------------------- #
+@app.get("/graph")
+async def graph(
+    domain: str = Query(
+        ...,
+        description=(
+            "Domain to build a registrant graph for, e.g. 'google.com'. "
+            "Returns related domains that share the same certificate "
+            "organization name (via crt.sh CT-log search). Returns an empty "
+            "graph when the WHOIS registrant is privacy-protected."
+        ),
+    ),
+):
+    """Return the domain graph: related domains registered by the same party."""
+    try:
+        dom = _normalize(domain)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse(status_code=422, content={"error": {"code": "invalid_domain", "message": str(e)}})
+    rdap = await _fetch_rdap(dom)
+    whois = _build_whois(dom, rdap)
+    return _domain_graph.build_domain_graph(dom, whois)
+
+
+# --------------------------------------------------------------------------- #
+# v2.3: Domain + SSL expiry watchers (P5.3)
+# --------------------------------------------------------------------------- #
+
+@app.post("/watch")
+async def register_watcher(payload: dict[str, Any] = Body(...)):
+    """Register a domain for expiry monitoring. When the domain or SSL
+    certificate is expiring within 30 days, the API POSTs a webhook payload.
+
+    Body: {"domain": "example.com", "webhook_url": "https://...", "webhook_secret": "..."}
+    """
+    domain = (payload.get("domain") or "").strip().lower()
+    if not domain:
+        return JSONResponse(status_code=422, content={"error": {"code": "invalid_domain", "message": "a domain is required"}})
+    return _watchers.register(domain, payload.get("webhook_url"), payload.get("webhook_secret"))
+
+
+@app.get("/watch/{watcher_id}")
+async def get_watcher(watcher_id: str):
+    """Get the status and history of a domain watcher."""
+    w = _watchers.get(watcher_id)
+    if not w:
+        return JSONResponse(status_code=404, content={"error": {"code": "not_found", "message": "watcher not found"}})
+    return w
+
+
+@app.delete("/watch/{watcher_id}")
+async def delete_watcher(watcher_id: str):
+    """Cancel a domain watcher."""
+    if _watchers.delete(watcher_id):
+        return {"deleted": True, "watcher_id": watcher_id}
+    return JSONResponse(status_code=404, content={"error": {"code": "not_found", "message": "watcher not found"}})
+
+
+@app.get("/watchers")
+async def list_watchers():
+    """List all registered watchers (admin endpoint)."""
+    return {"watchers": _watchers.list_all()}
+
+
+@app.post("/watch/run")
+async def run_watchers():
+    """Run the watcher check cycle. Cron-callable.
+
+    For each registered watcher, fetches WHOIS + SSL and fires a webhook if
+    an expiry is approaching (within 30 days) or changed.
+    """
+    def _sync_whois(domain: str):
+        """Blocking WHOIS fetch for the watcher cycle."""
+        url = RDAP_BOOTSTRAP.format(domain=domain)
+        try:
+            with httpx.Client(timeout=REQUEST_TIMEOUT, follow_redirects=True) as c:
+                r = c.get(url, headers={"Accept": "application/rdap+json"})
+            if r.status_code != 200:
+                return {}
+            return _build_whois(domain, r.json())
+        except Exception:
+            return {}
+
+    def _sync_ssl(domain: str):
+        """Blocking SSL fetch for the watcher cycle."""
+        try:
+            return _fetch_ssl_blocking(domain) or {}
+        except Exception:
+            return {}
+
+    return _watchers.run_check_cycle(_sync_whois, _sync_ssl)
